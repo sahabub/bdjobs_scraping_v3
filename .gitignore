@@ -1,0 +1,4 @@
+.idea/
+__pycache__/
+*.pyc
+bdjobs_scraped_backup.jsonl

@@ -37,7 +37,7 @@ NUM_WORKERS = 3
 BASE_URL = "https://bdjobs.com/h/jobs"
 TOTAL_PAGES = 40
 TEST_JOB_LIMIT = 2
-MAX_RETRIES = 3
+MAX_RETRIES = 2
 DELAY_BETWEEN_PAGES = 2
 DELAY_BETWEEN_JOBS = 1.5
 PAGE_LOAD_TIMEOUT = 35
@@ -186,10 +186,18 @@ class DatabaseManager:
                 user=self.config["user"],
                 password=self.config["password"],
             )
+        except psycopg2.Error as e:
+            logger.error(f"Database connection error: {e}")
+            yield None
+            return
+
+        try:
             yield conn
         except psycopg2.Error as e:
+            if conn:
+                conn.rollback()
             logger.error(f"Database error: {e}")
-            yield None
+            raise
         finally:
             if conn:
                 conn.close()
@@ -250,8 +258,8 @@ class DatabaseManager:
                         job_data.get("job_url"),
                         job_data.get("job_id"),
                         job_data.get("job_title"),
-                        job_data.get("application_deadline"),
-                        job_data.get("published_date"),
+                        normalize_db_date(job_data.get("application_deadline")),
+                        normalize_db_date(job_data.get("published_date")),
                         job_data.get("vacancy"),
                         job_data.get("salary"),
                         job_data.get("job_location"),
@@ -295,6 +303,42 @@ SECTION_BOUNDARIES = [
     "job location",
     "company information",
 ]
+
+
+def normalize_db_date(value):
+    """Convert scraped date strings to YYYY-MM-DD or None for SQL DATE columns."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() == "N/A":
+        return None
+    text = re.sub(
+        r"^(?:application\s+deadline|published)\s*:?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    for fmt in (
+        "%Y-%m-%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+    ):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    match = re.search(r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b", text)
+    if match:
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                return datetime.strptime(match.group(1), fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+    return None
 
 
 def clean_text(text):
@@ -546,6 +590,64 @@ def extract_experience_and_requirement(soup, visible_text=None):
     return experience, requirement if requirement else "N/A"
 
 
+def extract_summary_field(soup, label_name):
+    """Extract a labeled value from the <app-summary> card (new layout).
+
+    Each item renders as:
+      <p><span>Label:</span><span title="VALUE">VALUE</span></p>
+    """
+    container = soup.find("app-summary") or soup
+    target = label_name.strip().rstrip(":").lower()
+    for p in container.find_all("p"):
+        spans = p.find_all("span", recursive=False)
+        if len(spans) < 2:
+            continue
+        label = clean_text(spans[0].get_text()).rstrip(":").lower()
+        if label != target:
+            continue
+        value = clean_text(spans[1].get("title") or spans[1].get_text())
+        if value:
+            return value
+    return None
+
+
+def extract_application_deadline(soup, lines):
+    """Extract application deadline from new or legacy bdjobs detail DOM."""
+    for p in soup.find_all("p"):
+        text = clean_text(p.get_text())
+        if not text.lower().startswith("application deadline"):
+            continue
+        spans = p.find_all("span", recursive=False)
+        if len(spans) >= 2:
+            val = clean_text(spans[1].get_text())
+            if val:
+                return val
+        match = re.search(r"application\s+deadline\s*:\s*(.+)", text, re.IGNORECASE)
+        if match:
+            val = clean_text(match.group(1))
+            if val:
+                return val
+
+    deadline_tag = soup.find("p", class_="text-xs sm:text-sm font-semibold text-[#B32D7D]")
+    if deadline_tag:
+        val = clean_text(deadline_tag.get_text())
+        if val:
+            return val
+
+    idx = find_line_index(lines, ["Application Deadline :"])
+    if idx != -1 and idx + 1 < len(lines):
+        return lines[idx + 1]
+
+    for line in lines:
+        match = re.match(r"application\s+deadline\s*:\s*(.+)", line, re.IGNORECASE)
+        if match:
+            val = clean_text(match.group(1))
+            if val:
+                return val
+
+    return "N/A"
+
+
 def extract_salary_from_soup(soup):
     """Salary rows use: <div class="text-[#333] flex gap-1 ...">
     <span>Salary:</span><span class="font-semibold">VALUE</span></div>
@@ -570,7 +672,12 @@ def extract_salary_from_soup(soup):
 
 
 def extract_salary(soup, visible_text=None):
-    # Primary: direct DOM match on the label/value span pair
+    # Primary: new <app-summary> label/value span pair
+    salary = extract_summary_field(soup, "Salary")
+    if salary:
+        return salary
+
+    # Legacy DOM match on the label/value span pair
     salary = extract_salary_from_soup(soup)
     if salary:
         return salary
@@ -697,6 +804,9 @@ def extract_company_and_job_title(soup):
 
     title_tag = soup.find(
         "h2",
+        class_=lambda x: x and "text-[#101828]" in str(x) and "font-semibold" in str(x),
+    ) or soup.find(
+        "h2",
         class_=lambda x: x and "text-[#2F64A3]" in str(x),
     )
     if title_tag:
@@ -704,10 +814,19 @@ def extract_company_and_job_title(soup):
 
     company_tag = soup.find(
         "h2",
+        class_=lambda x: x and "text-[#0E6596]" in str(x) and "hover:underline" in str(x),
+    ) or soup.find(
+        "h2",
         class_=lambda x: x and "text-[#333]" in str(x) and "hover:underline" in str(x),
     )
     if company_tag:
         company_name = clean_text(company_tag.get_text())
+    else:
+        article = soup.find("article")
+        if article:
+            article_h2 = article.find("h2", attrs={"title": True})
+            if article_h2:
+                company_name = clean_text(article_h2.get("title") or article_h2.get_text())
 
     return company_name, job_title
 
@@ -876,7 +995,10 @@ def scrape_job_details_with_driver(driver, job_url):
     try:
         WebDriverWait(driver, DETAIL_WAIT_SECONDS).until(
             lambda d: "Application Deadline" in d.page_source
-            or len(d.find_elements(By.TAG_NAME, "h2")) >= 2
+            and (
+                len(d.find_elements(By.TAG_NAME, "app-summary")) > 0
+                or len(d.find_elements(By.TAG_NAME, "h2")) >= 2
+            )
         )
     except TimeoutException:
         logger.warning(f"Detail page wait timed out, parsing whatever loaded: {job_url}")
@@ -889,39 +1011,42 @@ def scrape_job_details_with_driver(driver, job_url):
 
     company_name, job_title = extract_company_and_job_title(soup)
 
-    deadline_tag = soup.find("p", class_="text-xs sm:text-sm font-semibold text-[#B32D7D]")
-    application_deadline = deadline_tag.get_text(strip=True) if deadline_tag else "N/A"
+    application_deadline = extract_application_deadline(soup, lines)
 
-    if application_deadline == "N/A":
-        idx = find_line_index(lines, ["Application Deadline :"])
-        if idx != -1 and idx + 1 < len(lines):
-            application_deadline = lines[idx + 1]
+    published_date = extract_summary_field(soup, "Published") or "N/A"
+    if published_date == "N/A":
+        published_idx = find_line_index(lines, ["Published:"])
+        if published_idx != -1 and published_idx + 1 < len(lines):
+            published_date = lines[published_idx + 1]
+        else:
+            for span in soup.find_all("span", class_="font-semibold"):
+                text = clean_text(span.get_text())
+                if re.search(r"\b\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\b", text):
+                    published_date = text
+                    break
 
-    published_date = "N/A"
-    published_idx = find_line_index(lines, ["Published:"])
-    if published_idx != -1 and published_idx + 1 < len(lines):
-        published_date = lines[published_idx + 1]
-    else:
-        for span in soup.find_all("span", class_="font-semibold"):
-            text = clean_text(span.get_text())
-            if re.search(r"\b\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\b", text):
-                published_date = text
-                break
+    vacancy = extract_summary_field(soup, "Vacancy") or "N/A"
+    if vacancy == "N/A":
+        vacancy_idx = find_line_index(lines, ["Vacancy:"])
+        if vacancy_idx != -1 and vacancy_idx + 1 < len(lines):
+            vacancy = lines[vacancy_idx + 1]
+        else:
+            for span in soup.find_all("span", class_="font-semibold"):
+                text = clean_text(span.get_text())
+                if text.isdigit() and len(text) <= 3:
+                    vacancy = text
+                    break
 
-    vacancy = "N/A"
-    vacancy_idx = find_line_index(lines, ["Vacancy:"])
-    if vacancy_idx != -1 and vacancy_idx + 1 < len(lines):
-        vacancy = lines[vacancy_idx + 1]
-    else:
-        for span in soup.find_all("span", class_="font-semibold"):
-            text = clean_text(span.get_text())
-            if text.isdigit() and len(text) <= 3:
-                vacancy = text
-                break
-
-    location_tag = soup.find("span", class_="font-semibold break-words group relative")
-    job_location = location_tag.get_text(strip=True) if location_tag else "N/A"
-
+    job_location = extract_summary_field(soup, "Location") or "N/A"
+    if job_location == "N/A":
+        loc_section = soup.find("div", id="jobLocationSection")
+        if loc_section:
+            loc_ps = loc_section.find_all("p")
+            if len(loc_ps) >= 2:
+                job_location = clean_text(loc_ps[1].get_text()) or "N/A"
+    if job_location == "N/A":
+        location_tag = soup.find("span", class_="font-semibold break-words group relative")
+        job_location = location_tag.get_text(strip=True) if location_tag else "N/A"
     if job_location == "N/A":
         location_idx = find_line_index(lines, ["Location:", "Job Location"])
         if location_idx != -1 and location_idx + 1 < len(lines):
